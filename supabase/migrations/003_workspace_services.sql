@@ -54,10 +54,24 @@ declare a uuid; c uuid; tenant uuid; fid uuid; begin
 select s.assignment_id,ass.classroom_id,cl.institution_id into a,c,tenant from public.assignment_submissions s join public.assignments ass on ass.id=s.assignment_id join public.classrooms cl on cl.id=ass.classroom_id where s.id=p_submission;
 if c is null or not app_private.manages_class(c) or not app_private.can_read_submission(p_submission) then raise exception 'Not authorized' using errcode='42501'; end if;
 -- Assigned assessment feedback must not be released before the configured time.
-if exists(select 1 from public.assessments a1 join public.assessment_settings st on st.assessment_id=a1.id where a1.assignment_id=a and (st.feedback_release_at is null or st.feedback_release_at>now())) then raise exception 'Feedback release is restricted'; end if;
+if exists(select 1 from public.assessments a1 left join public.assessment_settings st on st.assessment_id=a1.id where a1.assignment_id=a and (st.feedback_release_at is null or st.feedback_release_at>now())) then raise exception 'Feedback release is restricted'; end if;
 insert into public.teacher_feedback(submission_id,teacher_id,body,released_at) values(p_submission,auth.uid(),btrim(p_body),now()) returning id into fid;
 insert into public.audit_logs(actor_id,institution_id,action,entity_id) values(auth.uid(),tenant,'feedback.release',fid);
 return fid; end $$;
 revoke all on function public.my_workspaces(),public.my_accessible_books(),public.edit_classroom(uuid,text,boolean),public.remove_classroom_student(uuid,uuid),public.revoke_classroom_invitation(uuid,text),public.revoke_license_allocation(uuid),public.add_released_feedback(uuid,text) from public,anon,authenticated;
 grant execute on function public.my_workspaces(),public.my_accessible_books(),public.edit_classroom(uuid,text,boolean),public.remove_classroom_student(uuid,uuid),public.revoke_classroom_invitation(uuid,text),public.revoke_license_allocation(uuid),public.add_released_feedback(uuid,text) to authenticated;
+-- Fail closed for staff access to removed students and unpublished assessment grades.
+create function app_private.active_student(p_class uuid,p_student uuid) returns boolean language sql stable security definer set search_path='' as $
+select exists(select 1 from public.classroom_enrollments e join public.classrooms c on c.id=e.classroom_id where e.classroom_id=p_class and e.student_id=p_student and e.active and c.archived_at is null and (c.institution_id is null or exists(select 1 from public.institution_memberships m where m.institution_id=c.institution_id and m.user_id=p_student and m.active))) $;
+create function app_private.can_read_grade(p_submission uuid) returns boolean language sql stable security definer set search_path='' as $
+select exists(select 1 from public.assignment_submissions s join public.assignments a on a.id=s.assignment_id where s.id=p_submission and ((app_private.manages_class(a.classroom_id) and app_private.active_student(a.classroom_id,s.student_id)) or (s.student_id=(select auth.uid()) and s.status in ('graded','returned') and not exists(select 1 from public.assessments ass left join public.assessment_settings st on st.assessment_id=ass.id where ass.assignment_id=a.id and (st.feedback_release_at is null or st.feedback_release_at>now()))))) $;
+revoke all on function app_private.active_student(uuid,uuid),app_private.can_read_grade(uuid) from public,anon,authenticated;
+grant execute on function app_private.active_student(uuid,uuid),app_private.can_read_grade(uuid) to authenticated;
+drop policy enrollment_scope on public.classroom_enrollments;
+create policy enrollment_scope on public.classroom_enrollments for select to authenticated using(student_id=(select auth.uid()) or (app_private.manages_class(classroom_id) and app_private.active_student(classroom_id,student_id)));
+drop policy target_scope on public.assignment_targets;
+create policy target_scope on public.assignment_targets for select to authenticated using((student_id=(select auth.uid()) and app_private.can_read_assignment(assignment_id)) or exists(select 1 from public.assignments a where a.id=assignment_id and app_private.manages_class(a.classroom_id) and app_private.active_student(a.classroom_id,student_id)));
+drop policy grade_scope on public.gradebook_entries;
+create policy grade_scope on public.gradebook_entries for select to authenticated using(app_private.can_read_grade(submission_id));
+
 commit;
